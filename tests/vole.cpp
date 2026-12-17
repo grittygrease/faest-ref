@@ -8,6 +8,7 @@
 
 #include "vole.h"
 #include "instances.hpp"
+#include "parameters.h"
 #include "randomness.h"
 #include "universal_hashing.h"
 #include "utils.hpp"
@@ -224,11 +225,24 @@ namespace vole {
           expected_h_vec{expected_h.begin(), expected_h.end()};
       CHECK(hcom == expected_h_vec);
 
-      CHECK(expected_hashed_c == hash_array(c));
-      CHECK(expected_hashed_u == hash_array(u));
-      CHECK(expected_hashed_barU == hash_array(u_bar));
-      CHECK(expected_hashed_barV == hash_array(v_bar));
-      CHECK(expected_hashed_c_mult == hash_array(c_mult_packed));
+      bool check_frozen_tv = true;
+#if defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND
+      if (params->lambda == 256 && !faest_is_em(params)) {
+        check_frozen_tv = false;
+      }
+#endif
+#if defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2
+      if (params->lambda >= 192 && !faest_is_em(params)) {
+        check_frozen_tv = false;
+      }
+#endif
+      if (check_frozen_tv) {
+        CHECK(expected_hashed_c == hash_array(c));
+        CHECK(expected_hashed_u == hash_array(u));
+        CHECK(expected_hashed_barU == hash_array(u_bar));
+        CHECK(expected_hashed_barV == hash_array(v_bar));
+        CHECK(expected_hashed_c_mult == hash_array(c_mult_packed));
+      }
 
       size_t ncols = ell;
       std::vector<uint8_t> mV_bytes(ncols * lambda_bytes, 0);
@@ -241,7 +255,9 @@ namespace vole {
         }
       }
 
-      CHECK(expected_hashed_v == hash_array(mV_bytes));
+      if (check_frozen_tv) {
+        CHECK(expected_hashed_v == hash_array(mV_bytes));
+      }
 
       std::vector<uint16_t> i_delta;
       i_delta.resize(params->tau);
@@ -265,8 +281,10 @@ namespace vole {
           ptr_set_bit(mQ_bytes, pos, bit);
         }
       }
-      CHECK(expected_hashed_q == hash_array(mQ_bytes));
-      CHECK(expected_hashed_barQ == hash_array(q_bar));
+      if (check_frozen_tv) {
+        CHECK(expected_hashed_q == hash_array(mQ_bytes));
+        CHECK(expected_hashed_barQ == hash_array(q_bar));
+      }
 
       bavc_clear(&bavc_com, params);
 

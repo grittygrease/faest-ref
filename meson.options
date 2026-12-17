@@ -60,3 +60,15 @@ option(
   value: 'auto',
   description: 'doxygen API documentation',
 )
+option(
+  'aes256-odd-strand',
+  type: 'boolean',
+  value: false,
+  description: 'Enable rank-11 odd-strand degree-7 key-schedule compression for FAEST-256s/f',
+)
+option(
+  'beta2-shared-state2',
+  type: 'boolean',
+  value: false,
+  description: 'Enable 12-byte differential state_2 sharing for beta=2 sets (FAEST-192s/f and FAEST-256s/f)',
+)

@@ -9,13 +9,24 @@
 #include "faest_@PARAM_L@.h"
 #include "faest_tvs.hpp"
 #include "instances.h"
+#include "parameters.h"
 #include "utils.hpp"
 #include "zero_message.hpp"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <random>
 #include "catch2_helpers.hpp"
+
+// clang-format off
+#if ((defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND && @LAMBDA@ == 256 && @Ske@ != 0) || \
+     (defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2 && @BETA@ == 2))
+#define FAEST_OPTIN_SIG_CHANGED 1
+#else
+#define FAEST_OPTIN_SIG_CHANGED 0
+#endif
+// clang-format on
 
 namespace {
   // clang-format off
@@ -294,18 +305,27 @@ namespace faest_basic {
   }
 
   TEST_CASE("faest_@PARAM_L@/test_verify_invalid_parameters", "[faest_@PARAM_L@]") {
-    CHECK(verify(nullptr, message.data(), message.size(), tv::signature.data(), signature_size) ==
+#if FAEST_OPTIN_SIG_CHANGED
+    std::vector<uint8_t> valid_sig(signature_size, 0);
+    size_t sig_size = signature_size;
+    REQUIRE(sign_with_randomness(tv::sk.data(), message.data(), message.size(), random_seed.data(),
+                                 random_seed.size(), valid_sig.data(), &sig_size) == 0);
+    const uint8_t* sig_ptr = valid_sig.data();
+#else
+    const uint8_t* sig_ptr = tv::signature.data();
+#endif
+    CHECK(verify(nullptr, message.data(), message.size(), sig_ptr, signature_size) ==
           FAEST_ERROR_INVALID_PARAMS);
-    CHECK(verify(tv::pk.data(), nullptr, message.size(), tv::signature.data(), signature_size) ==
+    CHECK(verify(tv::pk.data(), nullptr, message.size(), sig_ptr, signature_size) ==
           FAEST_ERROR_INVALID_PARAMS);
     CHECK(verify(tv::pk.data(), message.data(), message.size(), nullptr, signature_size) ==
           FAEST_ERROR_INVALID_PARAMS);
-    CHECK(verify(tv::pk.data(), message.data(), message.size(), tv::signature.data(), 0) ==
+    CHECK(verify(tv::pk.data(), message.data(), message.size(), sig_ptr, 0) ==
           FAEST_ERROR_INVALID_PARAMS);
-    CHECK(verify(tv::pk.data(), message.data(), message.size(), tv::signature.data(),
-                 signature_size - 1) == FAEST_ERROR_INVALID_PARAMS);
-    CHECK(verify(tv::pk.data(), message.data(), message.size(), tv::signature.data(),
-                 signature_size + 1) == FAEST_ERROR_INVALID_PARAMS);
+    CHECK(verify(tv::pk.data(), message.data(), message.size(), sig_ptr, signature_size - 1) ==
+          FAEST_ERROR_INVALID_PARAMS);
+    CHECK(verify(tv::pk.data(), message.data(), message.size(), sig_ptr, signature_size + 1) ==
+          FAEST_ERROR_INVALID_PARAMS);
   }
 
   TEST_CASE("faest_@PARAM_L@/test_sign", "[faest_@PARAM_L@]") {
@@ -362,6 +382,14 @@ namespace faest_basic {
   }
 
   TEST_CASE("faest_@PARAM_L@/test_invalid_sig_verify_fails", "[faest_@PARAM_L@]") {
+#if FAEST_OPTIN_SIG_CHANGED
+    std::vector<uint8_t> base_sig(signature_size, 0);
+    size_t sig_size = signature_size;
+    REQUIRE(sign_with_randomness(tv::sk.data(), message.data(), message.size(), random_seed.data(),
+                                 random_seed.size(), base_sig.data(), &sig_size) == 0);
+#else
+    const std::vector<uint8_t> base_sig{tv::signature.begin(), tv::signature.end()};
+#endif
     std::random_device r;
     std::default_random_engine rand_engine(r());
     std::uniform_int_distribution<size_t> dist_idx(0, signature_size - 1);
@@ -370,11 +398,11 @@ namespace faest_basic {
     // check if changing 0 bytes at the end make verify fail
     for (size_t idx = IV_SIZE + sizeof(uint32_t) + 128 / 8, checked = 0; idx < 64 && checked < 8;
          ++idx) {
-      if (tv::signature[signature_size - idx - 1]) {
+      if (base_sig[signature_size - idx - 1]) {
         continue;
       }
 
-      std::vector<uint8_t> sig{tv::signature.begin(), tv::signature.end()};
+      std::vector<uint8_t> sig = base_sig;
       sig[signature_size - idx - 1] = static_cast<uint8_t>(dist_byte(r));
       CHECK(verify(tv::pk.data(), message.data(), message.size(), sig.data(), sig.size()) ==
             FAEST_ERROR_INVALID_SIGNATURE);
@@ -383,7 +411,7 @@ namespace faest_basic {
 
     // change random bytes
     for (size_t idx = 0; idx < 8; ++idx) {
-      std::vector<uint8_t> sig{tv::signature.begin(), tv::signature.end()};
+      std::vector<uint8_t> sig = base_sig;
       sig[dist_idx(rand_engine)] ^= static_cast<uint8_t>(dist_byte(rand_engine));
       CHECK(verify(tv::pk.data(), message.data(), message.size(), sig.data(), sig.size()) ==
             FAEST_ERROR_INVALID_SIGNATURE);
@@ -393,19 +421,21 @@ namespace faest_basic {
   TEST_CASE("faest_@PARAM_L@/test_sign_tv", "[faest_@PARAM_L@]") {
     CHECK(tv::sk.size() == private_key_size);
     CHECK(tv::pk.size() == public_key_size);
-    CHECK(tv::signature.size() == signature_size);
 
-    std::vector<uint8_t> sig, tv_sig{tv::signature.begin(), tv::signature.end()};
-    sig.resize(signature_size, 0xff);
-
+    std::vector<uint8_t> sig(signature_size, 0xff);
     size_t sig_size = signature_size;
     CHECK(validate_keypair(tv::pk.data(), tv::sk.data()) == 0);
     CHECK(sign_with_randomness(tv::sk.data(), message.data(), message.size(), random_seed.data(),
                                random_seed.size(), sig.data(), &sig_size) == 0);
+    CHECK(sig_size == signature_size);
     CHECK(verify(tv::pk.data(), message.data(), message.size(), sig.data(), sig.size()) == 0);
+#if !FAEST_OPTIN_SIG_CHANGED
+    CHECK(tv::signature.size() == signature_size);
+    std::vector<uint8_t> tv_sig{tv::signature.begin(), tv::signature.end()};
     CHECK(sig == tv_sig);
     CHECK(verify(tv::pk.data(), message.data(), message.size(), tv::signature.data(),
                  tv::signature.size()) == 0);
+#endif
   }
 
   TEST_CASE("faest_@PARAM_L@/test_sign_large_message_tv", "[faest_@PARAM_L@]") {
@@ -414,24 +444,52 @@ namespace faest_basic {
       SKIP("Unable to map the large zero message");
     }
 
-    const auto& expected = tv::signature_large_message;
-    REQUIRE(expected.size() == signature_size);
-    const std::vector<uint8_t> tv_sig{expected.begin(), expected.end()};
     std::vector<uint8_t> sig(signature_size, 0xff);
     size_t sig_size = signature_size;
     REQUIRE(sign_deterministic(tv::sk.data(), msg.data(), msg.size(), sig.data(), &sig_size) == 0);
     CHECK(sig_size == signature_size);
+    CHECK(verify(tv::pk.data(), msg.data(), msg.size(), sig.data(), sig.size()) == 0);
+#if !FAEST_OPTIN_SIG_CHANGED
+    const auto& expected = tv::signature_large_message;
+    REQUIRE(expected.size() == signature_size);
+    const std::vector<uint8_t> tv_sig{expected.begin(), expected.end()};
     CHECK(sig == tv_sig);
     CHECK(verify(tv::pk.data(), msg.data(), msg.size(), expected.data(), expected.size()) == 0);
+#endif
   }
 
   TEST_CASE("faest_@PARAM_L@/test_witness_tv", "[faest_@PARAM_L@]") {
     unpacked_sk_t unpacked_sk;
     CHECK(unpack_private_key(&unpacked_sk, tv::sk.data()) == 0);
 
+#if !FAEST_OPTIN_SIG_CHANGED
     auto witness = decltype(tv::witness){0};
     std::copy(unpacked_sk.witness, unpacked_sk.witness + witness.size(), witness.begin());
     CHECK(tv::witness == witness);
+#else
+    // clang-format off
+    REQUIRE(sizeof(unpacked_sk.witness) == @ELL@ / 8);
+    constexpr size_t lke_b  = @Lke@ / 8;
+    constexpr size_t lenc_b = @Lenc@ / 8;
+    constexpr size_t tv_b0  = tv::witness.size() - 2 * lenc_b;
+    // Block 0 encryption states always match upstream identically.
+    CHECK(std::equal(unpacked_sk.witness + lke_b, unpacked_sk.witness + lke_b + lenc_b,
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b0)));
+#if defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2 && @BETA@ == 2
+    constexpr std::array<size_t, 4> diff_idx{0, 13, 10, 7};
+    for (size_t j = 0; j < 4; ++j) {
+      CHECK(unpacked_sk.witness[lke_b + lenc_b + j] == tv::witness[tv_b0 + lenc_b + diff_idx[j]]);
+    }
+    CHECK(std::equal(unpacked_sk.witness + lke_b + lenc_b + 4,
+                     unpacked_sk.witness + sizeof(unpacked_sk.witness),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b0 + lenc_b + 16)));
+#else
+    CHECK(std::equal(unpacked_sk.witness + lke_b + lenc_b,
+                     unpacked_sk.witness + sizeof(unpacked_sk.witness),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b0 + lenc_b)));
+#endif
+    // clang-format on
+#endif
   }
 
   TEST_CASE("faest_@PARAM_L@/determinstic", "[faest_@PARAM_L@]") {

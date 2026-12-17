@@ -10,9 +10,14 @@
 #endif
 
 #include "../aes.h"
+#include "../compat.h"
+#include "../fields_bf8.h"
+#include "parameters.h"
 
 #include "catch2_helpers.hpp"
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -155,8 +160,32 @@ namespace aes {
     aes_extend_witness_7(witness.data(), tv::sk.data() + params->owf_input_size, tv::sk.data(),
                          params);
 
+#if !(defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2)
     std::vector<uint8_t> expected_witness{tv::witness.begin(), tv::witness.end()};
     CHECK(expected_witness == witness);
+#else
+    const size_t lke_b  = params->Lke / 8;
+    const size_t lenc_b = params->Lenc / 8;
+    REQUIRE(witness.size() == lke_b + 2 * lenc_b - 12);
+    // Key schedule + Block 0 match upstream identically.
+    CHECK(std::equal(witness.begin(), witness.begin() + static_cast<std::ptrdiff_t>(lke_b + lenc_b),
+                     tv::witness.begin()));
+    // Block 1 state_2 shares 12 bytes with Block 0; the 4 differing bytes are {0, 13, 10, 7}.
+    const size_t b0_s2 = lke_b;
+    const size_t b1_s2 = lke_b + lenc_b;
+    constexpr std::array<size_t, 4> diff_idx{0, 13, 10, 7};
+    for (size_t i = 0; i < 16; ++i) {
+      if (std::find(diff_idx.begin(), diff_idx.end(), i) == diff_idx.end()) {
+        CHECK(tv::witness[b1_s2 + i] == tv::witness[b0_s2 + i]);
+      }
+    }
+    for (size_t j = 0; j < 4; ++j) {
+      CHECK(witness[b1_s2 + j] == tv::witness[b1_s2 + diff_idx[j]]);
+    }
+    // Block 1 rounds 4..10 match upstream identically.
+    CHECK(std::equal(witness.begin() + static_cast<std::ptrdiff_t>(b1_s2 + 4), witness.end(),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(b1_s2 + 16)));
+#endif
   }
 
   TEST_CASE("aes/test_extend_witness_new_aes256", "[aes]") {
@@ -169,8 +198,123 @@ namespace aes {
     aes_extend_witness_7(witness.data(), tv::sk.data() + params->owf_input_size, tv::sk.data(),
                          params);
 
+#if !(defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND) &&                              \
+    !(defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2)
     std::vector<uint8_t> expected_witness{tv::witness.begin(), tv::witness.end()};
     CHECK(expected_witness == witness);
+#else
+    const size_t lke_b    = params->Lke / 8;
+    const size_t lenc_b   = params->Lenc / 8;
+    const size_t tv_lke_b = 84;
+    const size_t tv_b0_s2 = tv_lke_b;
+
+#if defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2
+    const size_t tv_b1_s2 = tv_lke_b + lenc_b;
+    REQUIRE(witness.size() == lke_b + 2 * lenc_b - 12);
+    CHECK(std::equal(witness.begin() + static_cast<std::ptrdiff_t>(lke_b),
+                     witness.begin() + static_cast<std::ptrdiff_t>(lke_b + lenc_b),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b0_s2)));
+    constexpr std::array<size_t, 4> diff_idx{0, 13, 10, 7};
+    for (size_t i = 0; i < 16; ++i) {
+      if (std::find(diff_idx.begin(), diff_idx.end(), i) == diff_idx.end()) {
+        CHECK(tv::witness[tv_b1_s2 + i] == tv::witness[tv_b0_s2 + i]);
+      }
+    }
+    for (size_t j = 0; j < 4; ++j) {
+      CHECK(witness[lke_b + lenc_b + j] == tv::witness[tv_b1_s2 + diff_idx[j]]);
+    }
+    CHECK(std::equal(witness.begin() + static_cast<std::ptrdiff_t>(lke_b + lenc_b + 4),
+                     witness.end(),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b1_s2 + 16)));
+#else
+    REQUIRE(witness.size() == lke_b + 2 * lenc_b);
+    CHECK(std::equal(witness.begin() + static_cast<std::ptrdiff_t>(lke_b), witness.end(),
+                     tv::witness.begin() + static_cast<std::ptrdiff_t>(tv_b0_s2)));
+#endif
+
+#if defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND
+    REQUIRE(params->Lke == 352);
+
+    // All 60 FIPS-197 round-key words reconstruct uniquely from the 11 committed words via A^{-1}.
+    const auto sbox = [](uint8_t x) -> uint8_t {
+      const uint8_t inv = bf8_inv(x);
+      return static_cast<uint8_t>(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^
+                                  rotl8(inv, 4) ^ 0x63);
+    };
+    const auto inv_sbox = [](uint8_t y) -> uint8_t {
+      return bf8_inv(static_cast<uint8_t>(rotl8(y, 1) ^ rotl8(y, 3) ^ rotl8(y, 6) ^ 0x05));
+    };
+
+    aes_round_keys_t expected_rk{};
+    expand_key(&expected_rk, tv::sk.data() + params->owf_input_size, 8, 4, 14);
+
+    uint8_t rk[60 * 4] = {0};
+    std::memcpy(rk, witness.data(), 16);
+    for (unsigned int t = 1; t <= 7; ++t) {
+      const unsigned int base_w = 8 * t;
+      std::memcpy(rk + 4 * base_w, witness.data() + 4 * (3 + t), 4);
+      for (unsigned int c = 1; c < 4; ++c) {
+        const unsigned int cur = base_w + c;
+        for (unsigned int b = 0; b < 4; ++b) {
+          rk[4 * cur + b] = static_cast<uint8_t>(rk[4 * (cur - 8) + b] ^ rk[4 * (cur - 1) + b]);
+        }
+      }
+    }
+    uint8_t y[7][4] = {};
+    uint8_t s[6][4] = {};
+    for (unsigned int t = 1; t <= 7; ++t) {
+      for (unsigned int j = 0; j < 4; ++j) {
+        uint8_t x = static_cast<uint8_t>(rk[32 * t + j] ^ rk[32 * (t - 1) + j] ^
+                                         (j == 0 ? aes_round_constants[t - 1] : 0));
+        y[t - 1][(j + 1) % 4] = inv_sbox(x);
+      }
+    }
+    for (unsigned int r = 1; r <= 6; ++r) {
+      for (unsigned int b = 0; b < 4; ++b) {
+        s[r - 1][b] = sbox(rk[4 * (8 * r + 3) + b]);
+      }
+    }
+    for (unsigned int b = 0; b < 4; ++b) {
+      const uint8_t u0 = y[0][b];
+      const uint8_t u1 = static_cast<uint8_t>(y[1][b] ^ s[0][b]);
+      const uint8_t u2 = static_cast<uint8_t>(y[2][b] ^ s[1][b]);
+      const uint8_t u3 = static_cast<uint8_t>(y[3][b] ^ s[2][b]);
+      rk[4 * 7 + b]    = u0;
+      rk[4 * 6 + b]    = static_cast<uint8_t>(u0 ^ u3);
+      rk[4 * 5 + b]    = static_cast<uint8_t>(u0 ^ u2);
+      rk[4 * 4 + b]    = static_cast<uint8_t>(u0 ^ u1 ^ u2 ^ u3);
+    }
+    for (unsigned int r = 1; r < 7; ++r) {
+      const unsigned int cur  = 8 * r + 4;
+      const unsigned int prev = 8 * (r - 1) + 4;
+      for (unsigned int b = 0; b < 4; ++b) {
+        rk[4 * cur + b] = static_cast<uint8_t>(rk[4 * prev + b] ^ s[r - 1][b]);
+      }
+      for (unsigned int c = 1; c < 4; ++c) {
+        for (unsigned int b = 0; b < 4; ++b) {
+          rk[4 * (cur + c) + b] =
+              static_cast<uint8_t>(rk[4 * (prev + c) + b] ^ rk[4 * (cur + c - 1) + b]);
+        }
+      }
+    }
+    for (unsigned int w_idx = 0; w_idx < 60; ++w_idx) {
+      const aes_word_t word = expected_rk.round_keys[w_idx / 4][w_idx % 4];
+      uint8_t exp_w[4];
+      for (unsigned int b = 0; b < 4; ++b) {
+        exp_w[b] = static_cast<uint8_t>(word >> (8 * b));
+      }
+      CHECK(std::memcmp(rk + 4 * w_idx, exp_w, 4) == 0);
+    }
+    for (unsigned int idx = 0; idx < 3; ++idx) {
+      for (unsigned int b = 0; b < 4; ++b) {
+        CHECK((y[4 + idx][b] ^ y[idx][b] ^ s[3 + idx][b]) == 0);
+      }
+    }
+#else
+    CHECK(std::equal(witness.begin(), witness.begin() + static_cast<std::ptrdiff_t>(tv_lke_b),
+                     tv::witness.begin()));
+#endif
+#endif
   }
 
   TEST_CASE("aes/test_extend_witness_new_em128", "[aes]") {

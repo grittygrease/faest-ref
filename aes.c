@@ -19,6 +19,7 @@
 #include "cpu.h"
 #include "fields_bf8.h"
 #include "compat.h"
+#include "parameters.h"
 #include "utils.h"
 
 #if defined(HAVE_AESNI)
@@ -1180,19 +1181,34 @@ void aes_extend_witness_7(uint8_t* w, const uint8_t* key, const uint8_t* in,
 
   // line 7,8
   if (!is_em) {
-    const unsigned int nk = lambda / 32;
+#if defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND
+    if (lambda == 256) {
+      // Rank-11 odd-strand AES-256 key-schedule witness: W[0..3] and W[8,16,...,56] (352 bits).
+      for (unsigned int i = 0; i < 4; ++i) {
+        store_word(w, round_keys.round_keys[0][i]);
+        w += sizeof(aes_word_t);
+      }
+      for (unsigned int t = 1; t <= 7; ++t) {
+        store_word(w, round_keys.round_keys[2 * t][0]);
+        w += sizeof(aes_word_t);
+      }
+    } else
+#endif
+    {
+      const unsigned int nk = lambda / 32;
 
-    // Key schedule constraints only needed for normal AES, not EM variant.
-    for (unsigned int i = 0; i != nk; ++i) {
-      store_word(w, round_keys.round_keys[i / 4][i % 4]);
-      w += sizeof(aes_word_t);
-    }
+      // Key schedule constraints only needed for normal AES, not EM variant.
+      for (unsigned int i = 0; i != nk; ++i) {
+        store_word(w, round_keys.round_keys[i / 4][i % 4]);
+        w += sizeof(aes_word_t);
+      }
 
-    const unsigned int S_ke = params->Ske;
-    for (unsigned int j = 0, ik = nk; j < S_ke / 4; ++j) {
-      store_word(w, round_keys.round_keys[ik / 4][ik % 4]);
-      w += sizeof(aes_word_t);
-      ik += lambda == 192 ? 6 : 4;
+      const unsigned int S_ke = params->Ske;
+      for (unsigned int j = 0, ik = nk; j < S_ke / 4; ++j) {
+        store_word(w, round_keys.round_keys[ik / 4][ik % 4]);
+        w += sizeof(aes_word_t);
+        ik += lambda == 192 ? 6 : 4;
+      }
     }
   } else {
     const unsigned int lambda_bytes = lambda / 8;
@@ -1251,7 +1267,20 @@ void aes_extend_witness_7(uint8_t* w, const uint8_t* key, const uint8_t* in,
       shift_row(state, block_words);
       if (round % 2 == 0) {
         // line 23
+#if defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2
+        if (round == 2) {
+          // Only bytes {0, 13, 10, 7} of Block 1 state_2 differ from Block 0 (InvShiftRows col 0).
+          w[0] = (uint8_t)state[0];
+          w[1] = (uint8_t)(state[3] >> 8);
+          w[2] = (uint8_t)(state[2] >> 16);
+          w[3] = (uint8_t)(state[1] >> 24);
+          w += 4;
+        } else {
+          w = store_state(w, state, block_words);
+        }
+#else
         w = store_state(w, state, block_words);
+#endif
       }
       // line 24
       mix_column(state, block_words);
@@ -1260,6 +1289,7 @@ void aes_extend_witness_7(uint8_t* w, const uint8_t* key, const uint8_t* in,
     }
     // last round is not commited to, so not computed
   }
+  assert(w - w_out == params->ell / 8);
 }
 
 #if defined(OQS)

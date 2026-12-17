@@ -22,10 +22,24 @@
 #define FAEST_NK (FAEST_LAMBDA / 32)
 #define FAEST_R FAEST_@SSS@S_R
 
+#if FAEST_LAMBDA == 256 && defined(FAEST_AES256_ODD_STRAND) && FAEST_AES256_ODD_STRAND
+#define FAEST_USE_AES256_ODD_STRAND 1
+#else
+#define FAEST_USE_AES256_ODD_STRAND 0
+#endif
+
+#if FAEST_LAMBDA >= 192 && defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2
+#define FAEST_USE_BETA2_SHARED_STATE2 1
+#else
+#define FAEST_USE_BETA2_SHARED_STATE2 0
+#endif
+
+#if !FAEST_USE_AES256_ODD_STRAND
 #if FAEST_LAMBDA == 192
 #define IWD_INC 192
 #else
 #define IWD_INC 128
+#endif
 #endif
 
 #define bf_t bf@SSS@_t
@@ -84,12 +98,24 @@ static_assert(FAEST_EM_@SSS@F_R == FAEST_EM_@SSS@S_R, "Invalid parameters");
 static_assert(FAEST_EM_@SSS@F_LAMBDA * (FAEST_EM_@SSS@F_R + 1) / 8 ==
                   sizeof(aes_word_t) * FAEST_EM_@SSS@F_Nst * (FAEST_EM_@SSS@F_R + 1),
               "Invalid parameters");
+#if FAEST_USE_AES256_ODD_STRAND
+static_assert(FAEST_R == 14, "Odd-strand AES-256 requires 14 rounds");
+static_assert(FAEST_256S_Nst == 4 && FAEST_256F_Nst == 4, "Odd-strand AES-256 requires Nst == 4");
+static_assert(FAEST_256S_Lke == 352 && FAEST_256F_Lke == 352,
+              "Rank-11 odd-strand AES-256 requires Lke == 352");
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+static_assert(FAEST_@SSS@S_Nst == 4 && FAEST_@SSS@F_Nst == 4,
+              "beta=2 shared state_2 requires Nst == 4");
+#endif
 // clang-format on
 
 /* pad sizes to multiples of some value; assumes that a is a power of 2 */
 #define BF_ALLOC(s) faest_aligned_alloc(BF_ALIGN, ALIGN_TO((s) * sizeof(bf_t), BF_ALIGN))
 
+#if !FAEST_USE_AES256_ODD_STRAND
 #define RCON_EVERY (4 * (FAEST_LAMBDA / 128))
+#endif
 
 #if FAEST_LAMBDA == 128
 static ATTR_ALIGNED(BF_ALIGN) const uint8_t bf_c_bytes[9][BF128_NUM_BYTES] = {
@@ -226,11 +252,9 @@ static void aes_state_to_bytes_prover(bf_t out_deg[][2], const uint8_t* k, const
 }
 
 // SBOX AFFINE
-static void aes_sbox_eval_prover(bf_t state_deg7[][8], const uint8_t* state_bits,
-                                 bf_t* state_bits_tag, unsigned int Nst) {
-  const unsigned int Nstbytes = Nst * 4;
-
-  for (unsigned int j = 0; j < Nstbytes; j++) {
+static void aes_sbox_eval_bytes_prover(bf_t state_deg7[][8], const uint8_t* state_bits,
+                                       const bf_t* state_bits_tag, unsigned int nbytes) {
+  for (unsigned int j = 0; j < nbytes; j++) {
     bf_t state_conj[8];
     bf_t state_conj_tag[8];
     aes_f256_f2_conjugates_byte_1(state_conj, state_bits[j]);
@@ -310,10 +334,13 @@ static void aes_sbox_eval_prover(bf_t state_deg7[][8], const uint8_t* state_bits
   }
 }
 
-static void aes_sbox_eval_verifier(bf_t* state_key, const bf_t* state_bits_key, const bf_t* delta_i,
-                                   unsigned int Nst) {
-  const unsigned int Nstbytes = Nst * 4;
+static void aes_sbox_eval_prover(bf_t state_deg7[][8], const uint8_t* state_bits,
+                                 const bf_t* state_bits_tag, unsigned int Nst) {
+  aes_sbox_eval_bytes_prover(state_deg7, state_bits, state_bits_tag, Nst * 4);
+}
 
+static void aes_sbox_eval_bytes_verifier(bf_t* state_key, const bf_t* state_bits_key,
+                                         const bf_t* delta_i, unsigned int nbytes) {
   bf_t state_conj_key[8];
 
   // line 3+5: zeta is precomputed as bf_c
@@ -322,7 +349,7 @@ static void aes_sbox_eval_verifier(bf_t* state_key, const bf_t* state_bits_key, 
   bf_mul_inplace(&zeta_delta_i, &delta_i[6]);
 
   // line 6
-  for (unsigned int j = 0; j < Nstbytes; j++) {
+  for (unsigned int j = 0; j < nbytes; j++) {
     aes_f256_f2_conjugates_byte(state_conj_key, state_bits_key + j * 8);
     bf_t p1_key[4];
     bf_t f1_key[4];
@@ -369,6 +396,11 @@ static void aes_sbox_eval_verifier(bf_t* state_key, const bf_t* state_bits_key, 
 
     bf_add_inplace(&state_key[j], &zeta_delta_i);
   }
+}
+
+static void aes_sbox_eval_verifier(bf_t* state_key, const bf_t* state_bits_key, const bf_t* delta_i,
+                                   unsigned int Nst) {
+  aes_sbox_eval_bytes_verifier(state_key, state_bits_key, delta_i, Nst * 4);
 }
 
 // SHIFT ROWS
@@ -701,6 +733,7 @@ static void load_witness_keys(bf_t* keys, const byte_matrix_t* Q, const uint8_t*
 }
 
 // // KEY EXP FWD / BKWD
+#if !FAEST_USE_AES256_ODD_STRAND
 static void aes_keyexp_backward_byte_prover(uint8_t* y, bf_t* y_tag, bf_t* x_tilde_tag,
                                             const uint8_t* x, const byte_matrix_t* V,
                                             const uint8_t* key, const bf_t* key_tag,
@@ -928,13 +961,268 @@ static void aes_expkey_constraints_verifier(zk_hash_ctx* hasher, bf_t* k_key,
     }
   }
 }
+#else
+// Rank-11 odd-strand degree-7 MITM key schedule for AES-256 (Lke = 352 bits = 11 words):
+//   witness words 0..3:  W[0..3]  (RK[0])
+//   witness words 4..10: W[8], W[16], W[24], W[32], W[40], W[48], W[56]
+// Even round keys RK[2t] are bit-level degree-1 in even slots k_tag + 2 * t * 128.
+// Odd round keys RK[2r+1] are byte-level degree-7 (16 * 8 = 128 bf_t per round) in the
+// disjoint odd slots k_tag + (2 * r + 1) * 128, reusing rkeys_tag / rkeys_key directly.
+// Because the 4-word odd-strand prefix-XOR matrix M satisfies M^4 = I and (M^k * 1)_3 = delta_{k,0},
+// RK[1] = W[4..7] recovers via A^{-1} (8 wordwise XORs from Y[0..3], S[0..2]), and the remaining
+// checks collapse to 3 periodicity identities (12 degree-7 byte constraints): Y[4+k] ^ Y[k] ^ S[3+k] = 0.
+static void aes_256_expkey_mitm_prover(zk_hash_7_ctx* hasher, uint8_t* k, bf_t* k_tag,
+                                       const uint8_t* w, const byte_matrix_t* V) {
+  // 1. Even strand: RK[0], RK[2], ..., RK[14] at degree 1
+  memcpy(k, w, 16);
+  load_witness_tags(k_tag, V, 0, 128);
+  for (unsigned int t = 1; t <= 7; ++t) {
+    const unsigned int base_w = 8 * t;
+    const unsigned int wit_w  = 3 + t;
+    memcpy(k + 4 * base_w, w + 4 * wit_w, 4);
+    load_witness_tags(k_tag + 32 * base_w, V, 32 * wit_w, 32);
+    for (unsigned int c = 1; c < 4; ++c) {
+      const unsigned int cur = base_w + c;
+      xor_small_u8_array(k + 4 * cur, k + 4 * (cur - 8), k + 4 * (cur - 1), 4);
+      for (unsigned int bi = 0; bi < 32; ++bi) {
+        bf_add(&k_tag[32 * cur + bi], &k_tag[32 * (cur - 8) + bi], &k_tag[32 * (cur - 1) + bi]);
+      }
+    }
+  }
+
+  // 2. Compute Y[0..3] = RotWord^{-1}(InvSubWord(W[8t] ^ W[8(t-1)] ^ Rcon[t-1])) (t=1..4)
+  //    and S[0..2] = SubWord(W[8r+3]) (r=1..3) at exact degree 7.
+  //    Y[4..6] and S[3..5] are computed on the fly in Step 4 to keep stack usage small.
+  bf_t y_deg7[4][4][8];
+  bf_t s_deg7[3][4][8];
+  uint8_t in_b[4];
+  bf_t in_tag[32];
+  bf_t inv_deg7[4][8];
+  for (unsigned int t = 1; t <= 4; ++t) {
+    xor_small_u8_array(in_b, k + 32 * t, k + 32 * (t - 1), 4);
+    in_b[0] ^= aes_round_constants[t - 1];
+    for (unsigned int bi = 0; bi < 32; ++bi) {
+      bf_add(&in_tag[bi], &k_tag[256 * t + bi], &k_tag[256 * (t - 1) + bi]);
+    }
+    aes_inverse_sbox_eval_prover(inv_deg7, in_b, in_tag, 1);
+    for (unsigned int j = 0; j < 4; ++j) {
+      memcpy(y_deg7[t - 1][(j + 1) % 4], inv_deg7[j], 8 * sizeof(bf_t));
+    }
+  }
+  for (unsigned int r = 1; r <= 3; ++r) {
+    aes_sbox_eval_prover(s_deg7[r - 1], k + 32 * r + 12, k_tag + 256 * r + 96, 1);
+  }
+
+  // 3. Recover RK[1] = (W[4], W[5], W[6], W[7]) at degree 7 via A^{-1}:
+  //    u0 = Y1, u1 = Y2 ^ S1, u2 = Y3 ^ S2, u3 = Y4 ^ S3;
+  //    W[7] = u0, W[6] = u0 ^ u3, W[5] = u0 ^ u2, W[4] = u0 ^ u1 ^ u2 ^ u3.
+  {
+    bf_t* odd_rk_0 = k_tag + 128;
+    for (unsigned int b = 0; b < 4; ++b) {
+      for (unsigned int m = 0; m < 8; ++m) {
+        bf_t u0 = y_deg7[0][b][m];
+        bf_t u1, u2, u3, w4;
+        bf_add(&u1, &y_deg7[1][b][m], &s_deg7[0][b][m]);
+        bf_add(&u2, &y_deg7[2][b][m], &s_deg7[1][b][m]);
+        bf_add(&u3, &y_deg7[3][b][m], &s_deg7[2][b][m]);
+        odd_rk_0[8 * (12 + b) + m] = u0;
+        bf_add(&odd_rk_0[8 * (8 + b) + m], &u0, &u3);
+        bf_add(&odd_rk_0[8 * (4 + b) + m], &u0, &u2);
+        bf_add(&w4, &u0, &u1);
+        bf_add_inplace(&w4, &u2);
+        bf_add_inplace(&w4, &u3);
+        odd_rk_0[8 * b + m] = w4;
+      }
+    }
+  }
+
+  // 4. Propagate RK[3], RK[5], ..., RK[13] at degree 7 via S[r-1] and prefix-XOR,
+  //    emitting the 3 periodicity checks (12 degree-7 byte constraints) at r = 4, 5, 6:
+  //    Y[r] ^ Y[r - 4] ^ S[r - 1] == 0.
+  bf_t s_tmp[4][8];
+  bf_t tmp[8];
+  for (unsigned int r = 1; r < 7; ++r) {
+    const bf_t(*s_cur)[8];
+    if (r <= 3) {
+      s_cur = (const bf_t(*)[8])s_deg7[r - 1];
+    } else {
+      aes_sbox_eval_prover(s_tmp, k + 32 * r + 12, k_tag + 256 * r + 96, 1);
+      s_cur = (const bf_t(*)[8])s_tmp;
+    }
+
+    const bf_t* odd_rk_prev = k_tag + (2 * r - 1) * 128;
+    bf_t* odd_rk_cur        = k_tag + (2 * r + 1) * 128;
+    for (unsigned int b = 0; b < 4; ++b) {
+      for (unsigned int m = 0; m < 8; ++m) {
+        bf_add(&odd_rk_cur[8 * b + m], &odd_rk_prev[8 * b + m], &s_cur[b][m]);
+      }
+    }
+    for (unsigned int c = 1; c < 4; ++c) {
+      for (unsigned int b = 0; b < 4; ++b) {
+        for (unsigned int m = 0; m < 8; ++m) {
+          bf_add(&odd_rk_cur[8 * (4 * c + b) + m], &odd_rk_prev[8 * (4 * c + b) + m],
+                 &odd_rk_cur[8 * (4 * (c - 1) + b) + m]);
+        }
+      }
+    }
+
+    if (r >= 4) {
+      const unsigned int t = r + 1;
+      xor_small_u8_array(in_b, k + 32 * t, k + 32 * (t - 1), 4);
+      in_b[0] ^= aes_round_constants[t - 1];
+      for (unsigned int bi = 0; bi < 32; ++bi) {
+        bf_add(&in_tag[bi], &k_tag[256 * t + bi], &k_tag[256 * (t - 1) + bi]);
+      }
+      aes_inverse_sbox_eval_prover(inv_deg7, in_b, in_tag, 1);
+      for (unsigned int b = 0; b < 4; ++b) {
+        const bf_t* y_cur = inv_deg7[(b + 3) % 4];
+        for (unsigned int m = 0; m < 8; ++m) {
+          bf_add(&tmp[m], &y_cur[m], &y_deg7[r - 4][b][m]);
+          bf_add_inplace(&tmp[m], &s_tmp[b][m]);
+        }
+        zk_hash_7_update(hasher, tmp);
+      }
+    }
+  }
+
+  faest_explicit_bzero(in_b, sizeof(in_b));
+  faest_explicit_bzero(in_tag, sizeof(in_tag));
+  faest_explicit_bzero(inv_deg7, sizeof(inv_deg7));
+  faest_explicit_bzero(s_tmp, sizeof(s_tmp));
+  faest_explicit_bzero(tmp, sizeof(tmp));
+  faest_explicit_bzero(y_deg7, sizeof(y_deg7));
+  faest_explicit_bzero(s_deg7, sizeof(s_deg7));
+}
+
+static void aes_256_expkey_mitm_verifier(zk_hash_ctx* hasher, bf_t* k_key, const byte_matrix_t* Q,
+                                         const uint8_t* d, const bf_t* delta_i) {
+  // 1. Even strand: RK[0], RK[2], ..., RK[14] at degree 1
+  load_witness_keys(k_key, Q, d, &delta_i[0], 0, 128);
+  for (unsigned int t = 1; t <= 7; ++t) {
+    const unsigned int base_w = 8 * t;
+    const unsigned int wit_w  = 3 + t;
+    load_witness_keys(k_key + 32 * base_w, Q, d, &delta_i[0], 32 * wit_w, 32);
+    for (unsigned int c = 1; c < 4; ++c) {
+      const unsigned int cur = base_w + c;
+      for (unsigned int bi = 0; bi < 32; ++bi) {
+        bf_add(&k_key[32 * cur + bi], &k_key[32 * (cur - 8) + bi], &k_key[32 * (cur - 1) + bi]);
+      }
+    }
+  }
+
+  // 2. Compute Y[0..3] and S[0..2] at degree 7
+  bf_t y_key[4][4];
+  bf_t s_key[3][4];
+  bf_t in_key[32];
+  bf_t rcon_key[8];
+  bf_t inv_key[4];
+  for (unsigned int t = 1; t <= 4; ++t) {
+    for (unsigned int bi = 0; bi < 32; ++bi) {
+      bf_add(&in_key[bi], &k_key[256 * t + bi], &k_key[256 * (t - 1) + bi]);
+    }
+    bf_mul_bit_8(rcon_key, &delta_i[0], aes_round_constants[t - 1]);
+    for (unsigned int bi = 0; bi < 8; ++bi) {
+      bf_add_inplace(&in_key[bi], &rcon_key[bi]);
+    }
+    aes_inverse_sbox_eval_verifier(inv_key, in_key, delta_i, 1);
+    for (unsigned int j = 0; j < 4; ++j) {
+      y_key[t - 1][(j + 1) % 4] = inv_key[j];
+    }
+  }
+  for (unsigned int r = 1; r <= 3; ++r) {
+    aes_sbox_eval_verifier(s_key[r - 1], k_key + 256 * r + 96, delta_i, 1);
+  }
+
+  // 3. Recover RK[1] = (W[4], W[5], W[6], W[7]) at degree 7 via A^{-1}
+  {
+    bf_t* odd_rk_0 = k_key + 128;
+    for (unsigned int b = 0; b < 4; ++b) {
+      bf_t u0 = y_key[0][b];
+      bf_t u1, u2, u3, w4;
+      bf_add(&u1, &y_key[1][b], &s_key[0][b]);
+      bf_add(&u2, &y_key[2][b], &s_key[1][b]);
+      bf_add(&u3, &y_key[3][b], &s_key[2][b]);
+      odd_rk_0[12 + b] = u0;
+      bf_add(&odd_rk_0[8 + b], &u0, &u3);
+      bf_add(&odd_rk_0[4 + b], &u0, &u2);
+      bf_add(&w4, &u0, &u1);
+      bf_add_inplace(&w4, &u2);
+      bf_add_inplace(&w4, &u3);
+      odd_rk_0[b] = w4;
+    }
+  }
+
+  // 4. Propagate RK[3], RK[5], ..., RK[13] at degree 7 and emit the 3 periodicity checks
+  bf_t s_tmp[4];
+  for (unsigned int r = 1; r < 7; ++r) {
+    const bf_t* s_cur;
+    if (r <= 3) {
+      s_cur = s_key[r - 1];
+    } else {
+      aes_sbox_eval_verifier(s_tmp, k_key + 256 * r + 96, delta_i, 1);
+      s_cur = s_tmp;
+    }
+
+    const bf_t* odd_rk_prev = k_key + (2 * r - 1) * 128;
+    bf_t* odd_rk_cur        = k_key + (2 * r + 1) * 128;
+    for (unsigned int b = 0; b < 4; ++b) {
+      bf_add(&odd_rk_cur[b], &odd_rk_prev[b], &s_cur[b]);
+    }
+    for (unsigned int c = 1; c < 4; ++c) {
+      for (unsigned int b = 0; b < 4; ++b) {
+        bf_add(&odd_rk_cur[4 * c + b], &odd_rk_prev[4 * c + b], &odd_rk_cur[4 * (c - 1) + b]);
+      }
+    }
+
+    if (r >= 4) {
+      const unsigned int t = r + 1;
+      for (unsigned int bi = 0; bi < 32; ++bi) {
+        bf_add(&in_key[bi], &k_key[256 * t + bi], &k_key[256 * (t - 1) + bi]);
+      }
+      bf_mul_bit_8(rcon_key, &delta_i[0], aes_round_constants[t - 1]);
+      for (unsigned int bi = 0; bi < 8; ++bi) {
+        bf_add_inplace(&in_key[bi], &rcon_key[bi]);
+      }
+      aes_inverse_sbox_eval_verifier(inv_key, in_key, delta_i, 1);
+      for (unsigned int b = 0; b < 4; ++b) {
+        bf_t tmp;
+        bf_add(&tmp, &inv_key[(b + 3) % 4], &y_key[r - 4][b]);
+        bf_add_inplace(&tmp, &s_tmp[b]);
+        zk_hash_update(hasher, &tmp);
+      }
+    }
+  }
+}
+#endif
+
+#if FAEST_USE_BETA2_SHARED_STATE2
+typedef struct {
+  bf_t fwd_byte0[8];
+  bf_t inv_col0[4][8];
+  const uint8_t* b0_state2;
+  unsigned int b0_state2_offset;
+} aes_beta2_r1_prover_t;
+
+typedef struct {
+  bf_t fwd_byte0;
+  bf_t inv_col0[4];
+  unsigned int b0_state2_offset;
+} aes_beta2_r1_verifier_t;
+#endif
 
 // // ENC CSTRNTS
 static int aes_enc_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* owf_in,
                                       const bf_t* owf_in_tag, const uint8_t* owf_out,
                                       const bf_t* owf_out_tag, const uint8_t* w,
                                       const byte_matrix_t* V, unsigned int witness_offset,
-                                      const uint8_t* k, const bf_t* k_tag, unsigned int Nst) {
+                                      const uint8_t* k, const bf_t* k_tag,
+#if FAEST_USE_AES256_ODD_STRAND
+                                      bool odd_rk_is_deg7,
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+                                      aes_beta2_r1_prover_t* shared_ctx, bool is_block1,
+#endif
+                                      unsigned int Nst) {
   const unsigned int Nstbits  = 32 * Nst;
   const unsigned int Nstbytes = Nstbits / 8;
 
@@ -947,7 +1235,17 @@ static int aes_enc_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* owf_
     return FAEST_ERROR_MEMORY;
   }
 
-  aes_add_round_key_prover(state_bits, state_bits_tag, owf_in, owf_in_tag, k, k_tag, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+  if (is_block1) {
+    state_bits[0] = owf_in[0] ^ k[0];
+    for (unsigned int bi = 0; bi < 8; ++bi) {
+      bf_add(&state_bits_tag[bi], &owf_in_tag[bi], &k_tag[bi]);
+    }
+  } else
+#endif
+  {
+    aes_add_round_key_prover(state_bits, state_bits_tag, owf_in, owf_in_tag, k, k_tag, Nst);
+  }
 
   uint8_t* s_tilde      = &state_bits[Nstbytes];
   bf_t* s_tilde_tag     = &state_bits_tag[Nstbits];
@@ -960,12 +1258,70 @@ static int aes_enc_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* owf_
 
   // line 2
   for (unsigned int r = 0; r < FAEST_R / 2; r++) {
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && is_block1) {
+      // Block 1 Round 1-2 differential check: 1 forward S-box, 4 InvS-boxes, 4 constraints.
+      bf_t b1_sbox0[8];
+      bf_t delta[8];
+      bf_t d2[8];
+      bf_t d3[8];
+      bf_t c2;
+      bf_load(&c2, bf_bc_2_bytes);
+      aes_sbox_eval_bytes_prover(&b1_sbox0, state_bits, state_bits_tag, 1);
+      for (unsigned int m = 0; m < 8; ++m) {
+        bf_add(&delta[m], &b1_sbox0[m], &shared_ctx->fwd_byte0[m]);
+        bf_mul(&d2[m], &c2, &delta[m]);
+        bf_add(&d3[m], &d2[m], &delta[m]);
+      }
+
+      // The 4 committed bytes of Block 1 state_2 are stored in InvShiftRows col-0 order:
+      // state_2 bytes {0, 13, 10, 7}.
+      memcpy(s_dash_dash, w, 4);
+      load_witness_tags(s_dash_dash_tag, V, witness_offset, 32);
+      aes_inverse_sbox_eval_prover(b_deg, s_dash_dash, s_dash_dash_tag, 1);
+
+      const bf_t* diff_coeff[4] = {d2, delta, delta, d3};
+      bf_t tmp[8];
+      for (unsigned int j = 0; j < 4; ++j) {
+        for (unsigned int m = 0; m < 8; ++m) {
+          bf_add(&tmp[m], &b_deg[j][m], &shared_ctx->inv_col0[j][m]);
+          bf_add_inplace(&tmp[m], &diff_coeff[j][m]);
+        }
+        zk_hash_7_update(hasher, tmp);
+      }
+
+      static const unsigned int diff_idx[4] = {0, 13, 10, 7};
+      memcpy(s_tilde, shared_ctx->b0_state2, 16);
+      load_witness_tags(s_tilde_tag, V, shared_ctx->b0_state2_offset, 128);
+      for (unsigned int j = 0; j < 4; ++j) {
+        s_tilde[diff_idx[j]] = s_dash_dash[j];
+        memcpy(&s_tilde_tag[8 * diff_idx[j]], &s_dash_dash_tag[8 * j], 8 * sizeof(bf_t));
+      }
+
+      aes_bitwise_mix_column_prover(s, s_tag, s_tilde, s_tilde_tag, Nst);
+      aes_add_round_key_prover(state_bits, state_bits_tag, s, s_tag, k + 2 * Nstbytes,
+                               k_tag + 2 * Nstbits, Nst);
+
+      faest_explicit_bzero(b1_sbox0, sizeof(b1_sbox0));
+      faest_explicit_bzero(delta, sizeof(delta));
+      faest_explicit_bzero(d2, sizeof(d2));
+      faest_explicit_bzero(d3, sizeof(d3));
+      faest_explicit_bzero(tmp, sizeof(tmp));
+      continue;
+    }
+#endif
+
     // line 3
     // The forward state is consumed before the inverse S-box fills b_deg.
     bf_t(*state_deg7)[8] = b_deg;
 
     // line 4
     aes_sbox_eval_prover(state_deg7, state_bits, state_bits_tag, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && shared_ctx != NULL) {
+      memcpy(shared_ctx->fwd_byte0, state_deg7[0], 8 * sizeof(bf_t));
+    }
+#endif
 
     // line 5
     bf_t(*state_deg7_tmp)[8] = state_deg7 + Nstbytes;
@@ -975,12 +1331,24 @@ static int aes_enc_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* owf_
     aes_mix_columns_prover(state_deg7, (const bf_t(*)[8])state_deg7_tmp, Nst);
 
     // line 7
-    // s_tag is only needed for the bitwise MixColumns at the end of the round.
-    bf_t(*k_deg)[2] = (bf_t(*)[2])s_tag;
-    aes_state_to_bytes_prover(k_deg, k + (2 * r + 1) * Nstbytes, k_tag + (2 * r + 1) * Nstbits,
-                              Nst);
-    aes_add_round_key_bytes_prover_degree_7(state_deg7_tmp, (const bf_t(*)[8])state_deg7,
-                                            (const bf_t(*)[2])k_deg, Nst);
+#if FAEST_USE_AES256_ODD_STRAND
+    if (odd_rk_is_deg7) {
+      const bf_t* odd_rk_r = k_tag + (2 * r + 1) * Nstbits;
+      for (unsigned int i = 0; i < Nstbytes; i++) {
+        for (unsigned int m = 0; m < 8; m++) {
+          bf_add(&state_deg7_tmp[i][m], &state_deg7[i][m], &odd_rk_r[8 * i + m]);
+        }
+      }
+    } else
+#endif
+    {
+      // s_tag is only needed for the bitwise MixColumns at the end of the round.
+      bf_t(*k_deg)[2] = (bf_t(*)[2])s_tag;
+      aes_state_to_bytes_prover(k_deg, k + (2 * r + 1) * Nstbytes, k_tag + (2 * r + 1) * Nstbits,
+                                Nst);
+      aes_add_round_key_bytes_prover_degree_7(state_deg7_tmp, (const bf_t(*)[8])state_deg7,
+                                              (const bf_t(*)[2])k_deg, Nst);
+    }
 
     // line 10
     if (r == FAEST_R / 2 - 1) {
@@ -988,14 +1356,24 @@ static int aes_enc_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* owf_
                                k_tag + FAEST_R * Nstbits, Nst);
     } else {
       // line 11
-      memcpy(s_tilde, &w[(Nstbits * r) / 8], Nstbytes);
-      load_witness_tags(s_tilde_tag, V, witness_offset + Nstbits * r, Nstbits);
+#if FAEST_USE_BETA2_SHARED_STATE2
+      const unsigned int state_bit_off = is_block1 ? (Nstbits * r - 96) : (Nstbits * r);
+#else
+      const unsigned int state_bit_off = Nstbits * r;
+#endif
+      memcpy(s_tilde, &w[state_bit_off / 8], Nstbytes);
+      load_witness_tags(s_tilde_tag, V, witness_offset + state_bit_off, Nstbits);
     }
 
     // line 15
     aes_inverse_shiftrows_prover(s_dash_dash, s_dash_dash_tag, s_tilde, s_tilde_tag, Nst);
     // line 16
     aes_inverse_sbox_eval_prover(b_deg, s_dash_dash, s_dash_dash_tag, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && shared_ctx != NULL) {
+      memcpy(shared_ctx->inv_col0, b_deg, 4 * 8 * sizeof(bf_t));
+    }
+#endif
 
     // line 17
     bf_t tmp[8];
@@ -1026,6 +1404,12 @@ static int aes_enc_constraints_verifier(zk_hash_ctx* hasher, const bf_t* owf_in_
                                         const bf_t* owf_out_key, const byte_matrix_t* Q,
                                         const uint8_t* d, unsigned int witness_offset,
                                         const bf_t* rkeys_key, const bf_t* delta_i,
+#if FAEST_USE_AES256_ODD_STRAND
+                                        bool odd_rk_is_deg7,
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+                                        aes_beta2_r1_verifier_t* shared_ctx, bool is_block1,
+#endif
                                         unsigned int Nst) {
   const unsigned int Nstbits  = 32 * Nst;
   const unsigned int Nstbytes = Nstbits / 8;
@@ -1036,7 +1420,16 @@ static int aes_enc_constraints_verifier(zk_hash_ctx* hasher, const bf_t* owf_in_
     return FAEST_ERROR_MEMORY;
   }
 
-  aes_add_round_key_verifier(state_bits_key, owf_in_key, rkeys_key, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+  if (is_block1) {
+    for (unsigned int bi = 0; bi < 8; ++bi) {
+      bf_add(&state_bits_key[bi], &owf_in_key[bi], &rkeys_key[bi]);
+    }
+  } else
+#endif
+  {
+    aes_add_round_key_verifier(state_bits_key, owf_in_key, rkeys_key, Nst);
+  }
 
   bf_t* s_tilde_key     = &state_bits_key[Nstbits];
   bf_t* s_dash_dash_key = &state_bits_key[2 * Nstbits];
@@ -1046,12 +1439,50 @@ static int aes_enc_constraints_verifier(zk_hash_ctx* hasher, const bf_t* owf_in_
 
   // line 2
   for (unsigned int r = 0; r < FAEST_R / 2; r++) {
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && is_block1) {
+      // Block 1 Round 1-2 differential check: 1 forward S-box, 4 InvS-boxes, 4 constraints.
+      bf_t b1_sbox0, delta, d2, d3, c2;
+      bf_load(&c2, bf_bc_2_bytes);
+      aes_sbox_eval_bytes_verifier(&b1_sbox0, state_bits_key, delta_i, 1);
+      bf_add(&delta, &b1_sbox0, &shared_ctx->fwd_byte0);
+      bf_mul(&d2, &c2, &delta);
+      bf_add(&d3, &d2, &delta);
+
+      load_witness_keys(s_dash_dash_key, Q, d, &delta_i[0], witness_offset, 32);
+      aes_inverse_sbox_eval_verifier(b_key, s_dash_dash_key, delta_i, 1);
+
+      const bf_t diff_coeff[4] = {d2, delta, delta, d3};
+      for (unsigned int j = 0; j < 4; ++j) {
+        bf_t tmp;
+        bf_add(&tmp, &b_key[j], &shared_ctx->inv_col0[j]);
+        bf_add_inplace(&tmp, &diff_coeff[j]);
+        zk_hash_update(hasher, &tmp);
+      }
+
+      static const unsigned int diff_idx[4] = {0, 13, 10, 7};
+      load_witness_keys(s_tilde_key, Q, d, &delta_i[0], shared_ctx->b0_state2_offset, 128);
+      for (unsigned int j = 0; j < 4; ++j) {
+        memcpy(&s_tilde_key[8 * diff_idx[j]], &s_dash_dash_key[8 * j], 8 * sizeof(bf_t));
+      }
+
+      aes_bitwise_mix_column_verifier(s_key, s_tilde_key, Nst);
+      aes_add_round_key_verifier(state_bits_key, s_key, rkeys_key + 2 * Nstbits, Nst);
+      continue;
+    }
+#endif
+
     // line 3
     // Reuse the forward state for the inverse S-box result later in the round.
     bf_t* state_key = b_key; // Nstbytes
 
     // line 4
     aes_sbox_eval_verifier(state_key, state_bits_key, delta_i, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && shared_ctx != NULL) {
+      shared_ctx->fwd_byte0 = state_key[0];
+    }
+#endif
 
     // line 5
     bf_t* state_key_tmp = state_key + Nstbytes; // Nstbytes
@@ -1061,16 +1492,31 @@ static int aes_enc_constraints_verifier(zk_hash_ctx* hasher, const bf_t* owf_in_
     aes_mix_columns_verifier(state_key, state_key_tmp, Nst);
 
     // line 7
-    bf_t* k_key = s_key; // Consumed before bitwise MixColumns at the end of the round.
-    aes_state_to_bytes_verifier(k_key, rkeys_key + (2 * r + 1) * Nstbits, Nst);
-    aes_add_round_key_bytes_verifier(state_key_tmp, state_key, k_key, delta_i, Nst);
+#if FAEST_USE_AES256_ODD_STRAND
+    if (odd_rk_is_deg7) {
+      const bf_t* odd_rk_r = rkeys_key + (2 * r + 1) * Nstbits;
+      for (unsigned int i = 0; i < Nstbytes; i++) {
+        bf_add(&state_key_tmp[i], &state_key[i], &odd_rk_r[i]);
+      }
+    } else
+#endif
+    {
+      bf_t* k_key = s_key; // Consumed before bitwise MixColumns at the end of the round.
+      aes_state_to_bytes_verifier(k_key, rkeys_key + (2 * r + 1) * Nstbits, Nst);
+      aes_add_round_key_bytes_verifier(state_key_tmp, state_key, k_key, delta_i, Nst);
+    }
 
     // line 10
     if (r == FAEST_R / 2 - 1) {
       aes_add_round_key_verifier(s_tilde_key, owf_out_key, rkeys_key + FAEST_R * Nstbits, Nst);
     } else {
       // line 11
-      load_witness_keys(s_tilde_key, Q, d, &delta_i[0], witness_offset + Nstbits * r, Nstbits);
+#if FAEST_USE_BETA2_SHARED_STATE2
+      const unsigned int state_bit_off = is_block1 ? (Nstbits * r - 96) : (Nstbits * r);
+#else
+      const unsigned int state_bit_off = Nstbits * r;
+#endif
+      load_witness_keys(s_tilde_key, Q, d, &delta_i[0], witness_offset + state_bit_off, Nstbits);
     }
 
     // line 15
@@ -1080,6 +1526,11 @@ static int aes_enc_constraints_verifier(zk_hash_ctx* hasher, const bf_t* owf_in_
       b_key[n] = bf_zero();
     }
     aes_inverse_sbox_eval_verifier(b_key, s_dash_dash_key, delta_i, Nst);
+#if FAEST_USE_BETA2_SHARED_STATE2
+    if (r == 0 && shared_ctx != NULL) {
+      memcpy(shared_ctx->inv_col0, b_key, 4 * sizeof(bf_t));
+    }
+#endif
 
     // line 17
     bf_t tmp;
@@ -1169,8 +1620,21 @@ static int aes_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* w, const
     constant_to_vole_prover(out_tag, beta * blocksize);
 
     // line 16
+#if FAEST_USE_AES256_ODD_STRAND
+    aes_256_expkey_mitm_prover(hasher, rkeys, rkeys_tag, w, V);
+#else
     aes_expkey_constraints_prover(hasher, rkeys, rkeys_tag, w, V, params);
+#endif
   }
+
+#if FAEST_USE_AES256_ODD_STRAND
+  const bool odd_rk_is_deg7 = !faest_is_em(params);
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+  aes_beta2_r1_prover_t b0_ctx;
+  b0_ctx.b0_state2        = w + Lke / 8;
+  b0_ctx.b0_state2_offset = Lke;
+#endif
 
   // line 18
   for (unsigned int b = 0; b < beta; b++) {
@@ -1181,14 +1645,27 @@ static int aes_constraints_prover(zk_hash_7_ctx* hasher, const uint8_t* w, const
     // line 21
     ret = aes_enc_constraints_prover(hasher, in, in_tag, out + b * blocksize / 8,
                                      out_tag + b * blocksize, w + (Lke + b * Lenc) / 8, V,
-                                     Lke + b * Lenc, rkeys, rkeys_tag, Nst);
+                                     Lke + b * Lenc, rkeys, rkeys_tag,
+#if FAEST_USE_AES256_ODD_STRAND
+                                     odd_rk_is_deg7,
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+                                     beta == 2 ? &b0_ctx : NULL, beta == 2 && b == 1,
+#endif
+                                     Nst);
     if (FAEST_UNLIKELY(ret)) {
+#if FAEST_USE_BETA2_SHARED_STATE2
+      faest_explicit_bzero(&b0_ctx, sizeof(b0_ctx));
+#endif
       faest_aligned_free(in_tag);
       faest_free(in);
       return ret;
     }
   }
 
+#if FAEST_USE_BETA2_SHARED_STATE2
+  faest_explicit_bzero(&b0_ctx, sizeof(b0_ctx));
+#endif
   faest_aligned_free(in_tag);
   faest_free(in);
   return 0;
@@ -1255,8 +1732,19 @@ static int aes_constraints_verifier(zk_hash_ctx* hasher, const byte_matrix_t* Q,
     constant_to_vole_verifier(out_key, owf_out, &delta_i[0], beta * blocksize);
 
     // line 16
+#if FAEST_USE_AES256_ODD_STRAND
+    aes_256_expkey_mitm_verifier(hasher, rkeys_key, Q, d, delta_i);
+#else
     aes_expkey_constraints_verifier(hasher, rkeys_key, Q, d, delta_i, params);
+#endif
   }
+#if FAEST_USE_AES256_ODD_STRAND
+  const bool odd_rk_is_deg7 = !faest_is_em(params);
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+  aes_beta2_r1_verifier_t b0_ctx;
+  b0_ctx.b0_state2_offset = Lke;
+#endif
   // line 18
   for (unsigned int b = 0; b < beta; b++) {
     // line 20
@@ -1265,7 +1753,14 @@ static int aes_constraints_verifier(zk_hash_ctx* hasher, const byte_matrix_t* Q,
       bf_add_inplace(&in_key[0], &delta_i[0]);
     }
     ret = aes_enc_constraints_verifier(hasher, in_key, out_key + b * blocksize, Q, d,
-                                       Lke + b * Lenc, rkeys_key, delta_i, Nst);
+                                       Lke + b * Lenc, rkeys_key, delta_i,
+#if FAEST_USE_AES256_ODD_STRAND
+                                       odd_rk_is_deg7,
+#endif
+#if FAEST_USE_BETA2_SHARED_STATE2
+                                       beta == 2 ? &b0_ctx : NULL, beta == 2 && b == 1,
+#endif
+                                       Nst);
     if (FAEST_UNLIKELY(ret)) {
       faest_aligned_free(rkeys_key);
       return ret;

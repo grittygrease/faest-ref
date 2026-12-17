@@ -7,6 +7,7 @@
 #endif
 
 #include "instances.hpp"
+#include "parameters.h"
 
 #include "catch2_helpers.hpp"
 #include <cmath>
@@ -50,7 +51,12 @@ namespace instances {
       CHECK(sig_size == faest_param.sig_size);
 
       const auto beta = faest_is_em(&faest_param) ? 1 : (faest_param.lambda + 127) / 128;
-      CHECK(faest_param.ell == faest_param.Lke + beta * faest_param.Lenc);
+#if defined(FAEST_BETA2_SHARED_STATE2) && FAEST_BETA2_SHARED_STATE2
+      const unsigned int shared_bits = (beta == 2) ? 96 : 0;
+#else
+      const unsigned int shared_bits = 0;
+#endif
+      CHECK(faest_param.ell == faest_param.Lke + beta * faest_param.Lenc - shared_bits);
     }
   }
 
